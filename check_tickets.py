@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import urllib.parse
 import urllib.request
@@ -8,7 +9,10 @@ BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 
 VENUE_URL = "https://in.bookmyshow.com/cinemas/chennai/rakki-cinemas-omr-kelambakkam/buytickets/RAKK/20261219"
-MOVIE_URL = "https://in.bookmyshow.com/movies/chennai/avengers-doomsday/buytickets/ET00526312/20261219"
+
+# Matches non-regular screens only (intentionally excludes "Dolby Atmos" and generic "MS-Infinity Vsn")
+NON_REGULAR_RE = re.compile(r"\b(epiq|imax|dolby cinema|4dx|mx4d)\b", re.IGNORECASE)
+TARGET_DATE_RE = re.compile(r"\bsat\s*19\s*dec\b", re.IGNORECASE)
 
 
 def send_telegram(message: str) -> None:
@@ -19,9 +23,49 @@ def send_telegram(message: str) -> None:
         print("Telegram status:", resp.status)
 
 
+def extract_doomsday_blocks(page) -> list[str]:
+    return page.evaluate(
+        """() => {
+            const timeRegex = /\\b\\d{1,2}:\\d{2}\\s*(am|pm)\\b/i;
+            const blocks = new Set();
+            const candidates = Array.from(document.querySelectorAll("a, h1, h2, h3, h4, span, div"));
+
+            for (const el of candidates) {
+                if (el.closest("footer")) continue;
+                const ownText = (el.innerText || "").trim();
+                if (!ownText || ownText.length > 120) continue;
+                if (!ownText.toLowerCase().includes("doomsday")) continue;
+
+                let node = el;
+                for (let depth = 0; depth < 8 && node && node !== document.body; depth++) {
+                    const text = (node.innerText || "").trim();
+                    const lower = text.toLowerCase();
+
+                    if (text.length > 4000 || lower.includes("know more about bookmyshow")) {
+                        break;
+                    }
+
+                    // Stop walking up if another movie's link enters the container
+                    const otherMovieLinks = Array.from(node.querySelectorAll('a[href*="/movies/"]')).filter(
+                        (a) => !a.href.toLowerCase().includes("doomsday")
+                    );
+                    if (otherMovieLinks.length > 0) break;
+
+                    if (timeRegex.test(text)) {
+                        blocks.add(text);
+                        break;
+                    }
+                    node = node.parentElement;
+                }
+            }
+            return Array.from(blocks);
+        }"""
+    )
+
+
 def main() -> None:
     if "--test" in sys.argv:
-        send_telegram("Test alert: Your Avengers Doomsday Rakki EPIQ bot is working.")
+        send_telegram("Test alert: Tightened Rakki EPIQ (19 Dec) monitor is active.")
         return
 
     with sync_playwright() as p:
@@ -37,44 +81,52 @@ def main() -> None:
         )
         page = context.new_page()
 
-        # Check 1: Rakki Cinemas page specifically for Dec 19, 2026
         page.goto(VENUE_URL, wait_until="domcontentloaded", timeout=45000)
         page.wait_for_timeout(4000)
-        final_venue_url = page.url
-        venue_text = page.inner_text("body").lower()
 
-        if "attention required" in venue_text or "just a moment" in venue_text:
-            print("BLOCKED: Cloudflare challenged Check 1 (Venue URL).")
+        final_url = page.url
+        body_text = page.inner_text("body")
+        lower_body = body_text.lower()
+
+        if "attention required" in lower_body or "just a moment" in lower_body:
+            print("BLOCKED: Cloudflare challenged the venue page.")
+            browser.close()
+            return
+
+        if "rakki" not in lower_body:
+            print(f"WARNING: Unexpected page content (possible soft-block). URL: {final_url}")
+            browser.close()
+            return
+
+        main_content = body_text.split("Know more about BookMyShow")[0]
+
+        if "20261219" not in final_url or not TARGET_DATE_RE.search(main_content):
+            print(f"Sat 19 Dec is not open at Rakki Cinemas yet. Loaded URL: {final_url}")
+            browser.close()
+            return
+
+        doomsday_blocks = extract_doomsday_blocks(page)
+        if not doomsday_blocks:
+            print("Sat 19 Dec is open at Rakki, but Avengers: Doomsday is not listed yet.")
+            browser.close()
+            return
+
+        premium_matches = []
+        for block in doomsday_blocks:
+            if NON_REGULAR_RE.search(block):
+                cleaned = " | ".join(line.strip() for line in block.splitlines() if line.strip())
+                premium_matches.append(cleaned[:300])
+
+        if premium_matches:
+            details = "\n\n".join(premium_matches[:3])
+            send_telegram(
+                "EPIQ BOOKING OPEN! Avengers: Doomsday (non-regular screen) is live at Rakki Cinemas for Sat 19 Dec!\n\n"
+                f"{details}\n\n"
+                f"Book now: {VENUE_URL}"
+            )
+            print("ALERT SENT: Non-regular screen match found for Sat 19 Dec.")
         else:
-            # Cut off footer so "Movies Now Showing" does not cause false alerts
-            main_content = venue_text.split("know more about bookmyshow")[0]
-            if "20261219" in final_venue_url and "doomsday" in main_content and "epiq" in main_content:
-                send_telegram(
-                    "BOOKING OPEN! Avengers: Doomsday (EPIQ) is live at Rakki Cinemas for 19 Dec!\n\n"
-                    f"Book now: {VENUE_URL}"
-                )
-                browser.close()
-                return
-            print(f"Venue check complete. Loaded URL: {final_venue_url} | Not open yet.")
-
-        # Check 2: Avengers Doomsday Chennai Dec 19 showtimes list
-        page.goto(MOVIE_URL, wait_until="domcontentloaded", timeout=45000)
-        page.wait_for_timeout(4000)
-        final_movie_url = page.url
-        movie_text = page.inner_text("body").lower()
-
-        if "attention required" in movie_text or "just a moment" in movie_text:
-            print("BLOCKED: Cloudflare challenged Check 2 (Movie URL).")
-        else:
-            main_content = movie_text.split("know more about bookmyshow")[0]
-            if "20261219" in final_movie_url and "rakki" in main_content:
-                send_telegram(
-                    "BOOKING OPEN! Rakki Cinemas is now listed for Avengers: Doomsday on 19 Dec!\n\n"
-                    f"Book now: {VENUE_URL}"
-                )
-                browser.close()
-                return
-            print(f"Movie check complete. Loaded URL: {final_movie_url} | Rakki not listed yet.")
+            print("Avengers: Doomsday is listed on Sat 19 Dec at Rakki, but only on regular screens so far. Ignored.")
 
         browser.close()
 
